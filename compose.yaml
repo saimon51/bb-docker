@@ -1,0 +1,26 @@
+services:
+  bb:
+    build:
+      context: .
+      args:
+        EXTRA_APT_PACKAGES: ${EXTRA_APT_PACKAGES:-}
+    image: ghcr.io/saimon51/bb-docker:${BB_IMAGE_TAG:-latest}
+    hostname: bb # shown as the machine name in bb
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${BB_BIND:-127.0.0.1}:${BB_PORT:-38886}:38886"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # bb data, agents and their logins, Rust toolchains, git/gh config, SSH keys
+      - home:/home/bb
+      # Your repositories
+      - projects:/projects
+
+volumes:
+  home:
+  projects:

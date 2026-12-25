@@ -1,0 +1,107 @@
+name: Publish image
+
+# Builds, tests and publishes ghcr.io/<owner>/<repo>:<bb version> for every
+# stable bb release, then pins the newest version in the Dockerfile.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  push:
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, docker-entrypoint.sh, .github/scripts/**, .github/workflows/publish.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Rebuild this bb version (empty = build missing releases)
+        required: false
+
+concurrency:
+  group: publish
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.versions.outputs.image }}
+      versions: ${{ steps.versions.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Log in to GHCR
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"${{ github.token }}"
+      - name: Find versions to build
+        id: versions
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          FORCE_VERSION="$INPUT_VERSION"
+          # A change to the image itself rebuilds the current version.
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            FORCE_VERSION="$(sed -n 's/^ARG BB_VERSION=//p' Dockerfile)"
+          fi
+          export FORCE_VERSION
+          versions="$(bash .github/scripts/versions-to-build.sh "$image")"
+          echo "To build: $versions" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "image=$image"; echo "versions=$versions"; } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # oldest first, so "latest" ends on the newest
+      matrix:
+        version: ${{ fromJSON(needs.check.outputs.versions) }}
+    env:
+      IMAGE: ${{ needs.check.outputs.image }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }} # includes the version bump of the previous matrix job
+
+      - name: Build
+        run: |
+          docker build --pull --build-arg "BB_VERSION=$VERSION" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$IMAGE:$VERSION" .
+
+      - name: Test
+        run: bash .github/scripts/smoke-test.sh "$IMAGE:$VERSION" "$VERSION"
+
+      - name: Push
+        id: push
+        run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"${{ github.token }}"
+          docker push "$IMAGE:$VERSION"
+          # Rebuilding an older version must not move "latest" backwards.
+          pinned="$(sed -n 's/^ARG BB_VERSION=//p' Dockerfile)"
+          if [[ "$(printf '%s\n' "$pinned" "$VERSION" | sort -V | tail -n 1)" == "$VERSION" ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Keeps local builds on the same version. The commit also counts as repo
+      # activity, without which GitHub stops scheduled runs after 60 days.
+      - name: Pin the version in the Dockerfile
+        if: steps.push.outputs.newest == 'true' && github.ref_name == github.event.repository.default_branch
+        run: |
+          sed -i "s/^ARG BB_VERSION=.*/ARG BB_VERSION=$VERSION/" Dockerfile
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Update bb to $VERSION"
+          git pull --rebase
+          git push
